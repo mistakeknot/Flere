@@ -177,7 +177,11 @@ export class ModelRuntime implements Models {
 		const modelsStore =
 			options.modelsStore ??
 			(modelsPath
-				? new FileModelsStore(options.modelsStorePath ?? join(dirname(modelsPath), "models-store.json"))
+				? new FileModelsStore(
+						options.modelsStorePath ??
+							process.env.FLERE_MODELS_STORE_PATH ??
+							join(dirname(modelsPath), "models-store.json"),
+					)
 				: new InMemoryCodingAgentModelsStore());
 		const builtinModelDataGeneratedAt = builtinProviderCatalog.getBuiltinModelDataGeneratedAt();
 		const providers = builtinProviderCatalog

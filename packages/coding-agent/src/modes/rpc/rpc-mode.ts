@@ -26,9 +26,11 @@ import {
 	writeRawStdout,
 } from "../../core/output-guard.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
+import { workerIdentities } from "../../worker-rpc.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
 import { toJsonEvent } from "../json-event.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
+import { authErrorCode, isAuthCommand, type RpcAuthCommand, RpcAuthController } from "./rpc-auth.ts";
 import type {
 	RpcCommand,
 	RpcExtensionUIRequest,
@@ -51,15 +53,22 @@ export type {
  * Run in RPC mode.
  * Listens for JSON commands on stdin, outputs events and responses on stdout.
  */
-export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<never> {
+export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: { worker?: boolean } = {}): Promise<never> {
 	takeOverStdout();
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
+	let workerPromptSubmitted = false;
 
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 		writeRawStdout(serializeJsonLine(obj));
 	};
+	let auth = new RpcAuthController(
+		session.modelRuntime,
+		() => session.model,
+		(model) => session.setModel(model),
+		output,
+	);
 
 	const success = <T extends RpcCommand["type"]>(
 		id: string | undefined,
@@ -313,9 +322,17 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	runtimeHost.setRebindSession(async () => {
 		await rebindSession();
 	});
+	runtimeHost.setBeforeSessionInvalidate(() => auth.dispose());
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		auth.dispose();
+		auth = new RpcAuthController(
+			session.modelRuntime,
+			() => session.model,
+			(model) => session.setModel(model),
+			output,
+		);
 		await session.bindExtensions({
 			uiContext: createExtensionUIContext(),
 			mode: "rpc",
@@ -385,7 +402,60 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	// Handle a single command
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse | undefined> => {
 		const id = command.id;
+		if (options.worker) {
+			const allowed = [
+				"get_state",
+				"get_messages",
+				"get_entries",
+				"get_session_stats",
+				"get_last_assistant_text",
+				"get_commands",
+				"abort",
+				"prompt",
+				"set_auto_retry",
+				"set_auto_compaction",
+			];
+			const blocked =
+				!allowed.includes(command.type) ||
+				((command.type === "set_auto_retry" || command.type === "set_auto_compaction") &&
+					command.enabled !== false) ||
+				(command.type === "prompt" &&
+					(typeof command.message !== "string" ||
+						!command.message.trim() ||
+						Object.keys(command).some((key) => !["id", "type", "message"].includes(key))));
+			if (blocked)
+				return {
+					id,
+					type: "response",
+					command: command.type,
+					success: false,
+					error: "Command is outside the fixed worker policy",
+					errorCode: "worker_policy",
+				};
+			if (command.type === "prompt") {
+				if (workerPromptSubmitted)
+					return {
+						id,
+						type: "response",
+						command: command.type,
+						success: false,
+						error: "Worker prompt already submitted",
+						errorCode: "prompt_already_submitted",
+					};
+				workerPromptSubmitted = true;
+			}
+		}
 
+		if (isAuthCommand(command.type)) {
+			try {
+				return success(id, command.type, await auth.handle(command as RpcAuthCommand));
+			} catch (cause) {
+				return {
+					...error(id, command.type, "Provider connection request failed; retry or reconnect"),
+					errorCode: authErrorCode(cause),
+				} as RpcResponse;
+			}
+		}
 		switch (command.type) {
 			// =================================================================
 			// Prompting
@@ -461,6 +531,20 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					autoCompactionEnabled: session.autoCompactionEnabled,
 					messageCount: session.messages.length,
 					pendingMessageCount: session.pendingMessageCount,
+					...(options.worker
+						? {
+								worker: {
+									...workerIdentities.get(runtimeHost),
+									profile: "read-only-v1",
+									activeTools: session.getActiveToolNames(),
+									singlePrompt: true,
+									autoRetryEnabled: false,
+									providerMaxRetries: 0,
+									sandboxEffective: "tool-policy-read-only",
+									enforcement: "application-level-canonical-root",
+								},
+							}
+						: {}),
 				};
 				return success(id, "get_state", state);
 			}
@@ -730,6 +814,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			process.exit(exitCode);
 		}
 		shuttingDown = true;
+		auth.dispose();
 		for (const cleanup of signalCleanupHandlers) {
 			cleanup();
 		}
@@ -753,20 +838,28 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(line);
-		} catch (parseError: unknown) {
-			output(
-				error(
-					undefined,
-					"parse",
-					`Failed to parse command: ${parseError instanceof Error ? parseError.message : String(parseError)}`,
-				),
-			);
+		} catch {
+			output(error(undefined, "parse", "Failed to parse command JSON"));
+			await waitForRawStdoutBackpressure();
+			return;
+		}
+
+		if (
+			typeof parsed !== "object" ||
+			parsed === null ||
+			Array.isArray(parsed) ||
+			!("type" in parsed) ||
+			typeof parsed.type !== "string" ||
+			("id" in parsed && typeof parsed.id !== "string")
+		) {
+			output(error(undefined, "parse", "Command must be an object with a string type and optional string id"));
 			await waitForRawStdoutBackpressure();
 			return;
 		}
 
 		// Handle extension UI responses
 		if (
+			!options.worker &&
 			typeof parsed === "object" &&
 			parsed !== null &&
 			"type" in parsed &&

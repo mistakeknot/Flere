@@ -4,8 +4,8 @@
  */
 
 import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
+import { basename, dirname, join, resolve } from "path";
 import lockfile from "proper-lockfile";
 import { setTimeout as sleep } from "timers/promises";
 import { getAgentDir } from "../config.ts";
@@ -46,11 +46,24 @@ export interface AuthStorageBackend {
 	): Promise<T>;
 }
 
+/** Resolve existing symlinks before selecting the shared file's lock path. */
+export function resolvedAuthPath(path: string): string {
+	const absolute = resolve(normalizePath(path));
+	try {
+		return realpathSync(absolute);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		const parent = dirname(absolute);
+		if (parent === absolute) throw error;
+		return join(resolvedAuthPath(parent), basename(absolute));
+	}
+}
+
 export class FileAuthStorageBackend implements AuthStorageBackend {
 	private authPath: string;
 
 	constructor(authPath: string = join(getAgentDir(), "auth.json")) {
-		this.authPath = normalizePath(authPath);
+		this.authPath = resolvedAuthPath(authPath);
 	}
 
 	private ensureParentDir(): void {
@@ -61,8 +74,10 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 	}
 
 	private ensureFileExists(): void {
-		if (!existsSync(this.authPath)) {
-			writeFileSync(this.authPath, "{}", AUTH_FILE_WRITE_OPTIONS);
+		try {
+			writeFileSync(this.authPath, "{}", { ...AUTH_FILE_WRITE_OPTIONS, flag: "wx" });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 		}
 	}
 
@@ -345,7 +360,7 @@ export class AuthStorage implements CredentialStore {
 	}
 
 	static create(authPath: string = join(getAgentDir(), "auth.json")): AuthStorage {
-		const normalizedAuthPath = normalizePath(authPath);
+		const normalizedAuthPath = resolvedAuthPath(authPath);
 		return new AuthStorage(new FileAuthStorageBackend(normalizedAuthPath), normalizedAuthPath);
 	}
 

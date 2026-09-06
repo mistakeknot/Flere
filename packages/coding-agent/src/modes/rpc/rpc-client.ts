@@ -59,6 +59,7 @@ export class RpcClient {
 	private eventListeners: RpcEventListener[] = [];
 	private pendingRequests: Map<string, { resolve: (response: RpcResponse) => void; reject: (error: Error) => void }> =
 		new Map();
+	private pendingEventCollectors = new Set<(error: Error) => void>();
 	private requestId = 0;
 	private stderr = "";
 	private exitError: Error | null = null;
@@ -77,6 +78,7 @@ export class RpcClient {
 		}
 
 		this.exitError = null;
+		this.stderr = "";
 
 		const cliPath = this.options.cliPath ?? "dist/cli.js";
 		const args = ["--mode", "rpc"];
@@ -106,22 +108,22 @@ export class RpcClient {
 
 		childProcess.once("exit", (code, signal) => {
 			if (this.process !== childProcess) return;
-			const error = this.createProcessExitError(code, signal);
+			const error = this.exitError ?? this.createProcessExitError(code, signal);
 			this.exitError = error;
-			this.rejectPendingRequests(error);
+			this.rejectPendingOperations(error);
 		});
 		childProcess.once("error", (error) => {
 			if (this.process !== childProcess) return;
 			const processError = new Error(`Agent process error: ${error.message}. Stderr: ${this.stderr}`);
 			this.exitError = processError;
-			this.rejectPendingRequests(processError);
+			this.rejectPendingOperations(processError);
 		});
 		childProcess.stdin?.on("error", (error) => {
 			if (this.process !== childProcess) return;
 			const stdinError =
 				this.exitError ?? new Error(`Agent process stdin error: ${error.message}. Stderr: ${this.stderr}`);
 			this.exitError = stdinError;
-			this.rejectPendingRequests(stdinError);
+			this.rejectPendingOperations(stdinError);
 		});
 
 		// Set up strict JSONL reader for stdout.
@@ -132,6 +134,7 @@ export class RpcClient {
 		// Wait a moment for process to initialize
 		await new Promise((resolve) => setTimeout(resolve, 100));
 
+		if (this.exitError) throw this.exitError;
 		if (this.process.exitCode !== null) {
 			const error = this.exitError ?? this.createProcessExitError(this.process.exitCode, this.process.signalCode);
 			this.exitError = error;
@@ -143,27 +146,31 @@ export class RpcClient {
 	 * Stop the RPC agent process.
 	 */
 	async stop(): Promise<void> {
-		if (!this.process) return;
+		const childProcess = this.process;
+		if (!childProcess) return;
+
+		this.exitError ??= new Error("Client stopped");
+		this.rejectPendingOperations(this.exitError);
 
 		this.stopReadingStdout?.();
 		this.stopReadingStdout = null;
-		this.process.kill("SIGTERM");
 
-		// Wait for process to exit
-		await new Promise<void>((resolve) => {
-			const timeout = setTimeout(() => {
-				this.process?.kill("SIGKILL");
-				resolve();
-			}, 1000);
+		if (childProcess.exitCode === null && childProcess.signalCode === null) {
+			childProcess.kill("SIGTERM");
+			await new Promise<void>((resolve) => {
+				const timeout = setTimeout(() => {
+					childProcess.kill("SIGKILL");
+					resolve();
+				}, 1000);
 
-			this.process?.on("exit", () => {
-				clearTimeout(timeout);
-				resolve();
+				childProcess.once("exit", () => {
+					clearTimeout(timeout);
+					resolve();
+				});
 			});
-		});
+		}
 
 		this.process = null;
-		this.pendingRequests.clear();
 	}
 
 	/**
@@ -462,71 +469,94 @@ export class RpcClient {
 	 * Resolves when agent_settled event is received.
 	 */
 	waitForIdle(timeout = 60000): Promise<void> {
-		return new Promise((resolve, reject) => {
-			const timer = setTimeout(() => {
-				unsubscribe();
-				reject(new Error(`Timeout waiting for agent to become idle. Stderr: ${this.stderr}`));
-			}, timeout);
-
-			const unsubscribe = this.onEvent((event) => {
-				if (event.type === "agent_settled") {
-					clearTimeout(timer);
-					unsubscribe();
-					resolve();
-				}
-			});
-		});
+		return this.createEventCollector(timeout, false).promise.then(() => {});
 	}
 
 	/**
 	 * Collect events until agent becomes idle.
 	 */
 	collectEvents(timeout = 60000): Promise<JsonAgentSessionEvent[]> {
-		return new Promise((resolve, reject) => {
-			const events: JsonAgentSessionEvent[] = [];
-			const timer = setTimeout(() => {
-				unsubscribe();
-				reject(new Error(`Timeout collecting events. Stderr: ${this.stderr}`));
-			}, timeout);
-
-			const unsubscribe = this.onEvent((event) => {
-				events.push(event);
-				if (event.type === "agent_settled") {
-					clearTimeout(timer);
-					unsubscribe();
-					resolve(events);
-				}
-			});
-		});
+		return this.createEventCollector(timeout, true).promise;
 	}
 
 	/**
 	 * Send prompt and wait for completion, returning all events.
 	 */
 	async promptAndWait(message: string, images?: ImageContent[], timeout = 60000): Promise<JsonAgentSessionEvent[]> {
-		const eventsPromise = this.collectEvents(timeout);
-		await this.prompt(message, images);
-		return eventsPromise;
+		const collector = this.createEventCollector(timeout, true);
+		const controller = new AbortController();
+		try {
+			const [events] = await Promise.all([
+				collector.promise,
+				this.send({ type: "prompt", message, images }, controller.signal),
+			]);
+			return events;
+		} catch (error) {
+			const failure = error instanceof Error ? error : new Error(String(error));
+			collector.cancel(failure);
+			// Cancel local request bookkeeping only; the worker may already have accepted the prompt.
+			controller.abort(failure);
+			throw error;
+		}
 	}
 
 	// =========================================================================
 	// Internal
 	// =========================================================================
 
+	private createEventCollector(
+		timeout: number,
+		collect: boolean,
+	): { promise: Promise<JsonAgentSessionEvent[]>; cancel: (error: Error) => void } {
+		if (this.exitError || !this.process) {
+			return { promise: Promise.reject(this.exitError ?? new Error("Client not started")), cancel: () => {} };
+		}
+
+		let cancel: (error: Error) => void = () => {};
+		const promise = new Promise<JsonAgentSessionEvent[]>((resolve, reject) => {
+			const events: JsonAgentSessionEvent[] = [];
+			let settled = false;
+			const cleanup = () => {
+				clearTimeout(timer);
+				unsubscribe();
+				this.pendingEventCollectors.delete(cancel);
+			};
+			cancel = (error) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				reject(error);
+			};
+			const timer = setTimeout(() => {
+				const message = collect ? "Timeout collecting events" : "Timeout waiting for agent to become idle";
+				cancel(new Error(`${message}. Stderr: ${this.stderr}`));
+			}, timeout);
+			const unsubscribe = this.onEvent((event) => {
+				if (collect) events.push(event);
+				if (event.type === "agent_settled") {
+					settled = true;
+					cleanup();
+					resolve(events);
+				}
+			});
+			this.pendingEventCollectors.add(cancel);
+		});
+		return { promise, cancel };
+	}
+
 	private handleLine(line: string): void {
 		try {
 			const data = JSON.parse(line);
 
 			// Check if it's a response to a pending request
-			if (data.type === "response" && data.id && this.pendingRequests.has(data.id)) {
-				const pending = this.pendingRequests.get(data.id)!;
-				this.pendingRequests.delete(data.id);
-				pending.resolve(data as RpcResponse);
+			if (data.type === "response") {
+				const pending = this.pendingRequests.get(data.id);
+				pending?.resolve(data as RpcResponse);
 				return;
 			}
 
 			// Otherwise it's an event
-			for (const listener of this.eventListeners) {
+			for (const listener of [...this.eventListeners]) {
 				listener(data as JsonAgentSessionEvent);
 			}
 		} catch {
@@ -538,14 +568,18 @@ export class RpcClient {
 		return new Error(`Agent process exited (code=${code} signal=${signal}). Stderr: ${this.stderr}`);
 	}
 
-	private rejectPendingRequests(error: Error): void {
+	private rejectPendingOperations(error: Error): void {
 		for (const pending of this.pendingRequests.values()) {
 			pending.reject(error);
 		}
 		this.pendingRequests.clear();
+		for (const cancel of this.pendingEventCollectors) {
+			cancel(error);
+		}
 	}
 
-	private async send(command: RpcCommandBody): Promise<RpcResponse> {
+	private async send(command: RpcCommandBody, signal?: AbortSignal): Promise<RpcResponse> {
+		signal?.throwIfAborted();
 		const childProcess = this.process;
 		const stdin = childProcess?.stdin;
 		if (!childProcess || !stdin) {
@@ -569,21 +603,36 @@ export class RpcClient {
 		const fullCommand = { ...command, id } as RpcCommand;
 
 		return new Promise((resolve, reject) => {
-			const timeout = setTimeout(() => {
+			const onAbort = () => {
+				const error = signal?.reason instanceof Error ? signal.reason : new Error("Request cancelled");
+				this.pendingRequests.get(id)?.reject(error);
+			};
+			const cleanup = () => {
+				clearTimeout(timeout);
 				this.pendingRequests.delete(id);
-				reject(new Error(`Timeout waiting for response to ${command.type}. Stderr: ${this.stderr}`));
+				signal?.removeEventListener("abort", onAbort);
+			};
+			const timeout = setTimeout(() => {
+				this.pendingRequests
+					.get(id)
+					?.reject(new Error(`Timeout waiting for response to ${command.type}. Stderr: ${this.stderr}`));
 			}, 30000);
 
 			this.pendingRequests.set(id, {
 				resolve: (response) => {
-					clearTimeout(timeout);
-					resolve(response);
+					cleanup();
+					if (response.success) {
+						resolve(response);
+					} else {
+						reject(new Error(response.error));
+					}
 				},
 				reject: (error) => {
-					clearTimeout(timeout);
+					cleanup();
 					reject(error);
 				},
 			});
+			signal?.addEventListener("abort", onAbort, { once: true });
 
 			try {
 				stdin.write(serializeJsonLine(fullCommand));

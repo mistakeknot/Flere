@@ -150,6 +150,7 @@ async function createRuntimeHost(options: { withAuth: boolean; responseDelayMs: 
 		fork: vi.fn(async () => ({ cancelled: true, selectedText: "" })),
 		dispose: vi.fn(async () => {}),
 		setRebindSession: vi.fn(),
+		setBeforeSessionInvalidate: vi.fn(),
 	} as unknown as AgentSessionRuntime;
 
 	return {
