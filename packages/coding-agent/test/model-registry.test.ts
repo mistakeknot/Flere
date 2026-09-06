@@ -9,12 +9,13 @@ import type {
 	OpenAICompletionsCompat,
 } from "@earendil-works/pi-ai/compat";
 import { getApiProvider, getSupportedThinkingLevels } from "@earendil-works/pi-ai/compat";
+import { githubCopilotProvider } from "@earendil-works/pi-ai/providers/github-copilot";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { ModelsJsonProvider } from "../src/core/model-config.ts";
 import { clearApiKeyCache, type ModelRegistry, type ProviderConfigInput } from "../src/core/model-registry.ts";
 
-import { createModelRegistry } from "./model-runtime-test-utils.ts";
+import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 
 describe("ModelRegistry", () => {
 	let tempDir: string;
@@ -1884,17 +1885,37 @@ describe("ModelRegistry", () => {
 					refresh: "github-access-token",
 					access: "tid=test;exp=9999999999;proxy-ep=proxy.individual.githubcopilot.com;",
 					expires: Date.now() + 60_000,
-					availableModelIds: ["gpt-4.1"],
+					availableModelIds: ["test-picker-model", "remote-only-model"],
 				}));
 
 				const registry = await createModelRegistry(authStorage, modelsJsonPath);
-
-				expect(
-					registry
-						.getAvailable()
-						.filter((m) => m.provider === "github-copilot")
-						.map((m) => m.id),
-				).toEqual(["gpt-4.1"]);
+				const runtime = getModelRuntime(registry);
+				// Keep the real OAuth filter, but own both known catalog entries. One
+				// is unavailable to the account; the remote-only ID must not be added.
+				runtime.registerNativeProvider({
+					...githubCopilotProvider(),
+					getModels: () =>
+						["test-picker-model", "test-unavailable-model"].map((id) => ({
+							...openAiModel,
+							id,
+							provider: "github-copilot",
+							baseUrl: "https://copilot.fixture.invalid",
+						})),
+				});
+				// Registration refreshes availability asynchronously. Wait for that
+				// snapshot instead of starting a competing refresh with its own lifetime.
+				await vi.waitFor(() => {
+					expect(getModelsForProvider(registry, "github-copilot").map((model) => model.id)).toEqual([
+						"test-picker-model",
+						"test-unavailable-model",
+					]);
+					expect(
+						registry
+							.getAvailable()
+							.filter((m) => m.provider === "github-copilot")
+							.map((m) => m.id),
+					).toEqual(["test-picker-model"]);
+				});
 			});
 
 			test("getApiKeyAndHeaders resolves authHeader on every request", async () => {

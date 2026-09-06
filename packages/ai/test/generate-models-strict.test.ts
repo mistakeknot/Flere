@@ -7,6 +7,28 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 const temporaryRoots: string[] = [];
+const individualModelIds = [
+	"deepseek-v4-flash-0731",
+	"deepseek-v4-pro",
+	"deepseek-v4-pro-0813",
+	"glm-5.2",
+	"qwen3.6-flash",
+	"qwen3.7-max",
+	"qwen3.7-plus",
+	"qwen3.8-max",
+	"qwen3.8-max-preview",
+];
+
+function createIsolatedPackage() {
+	const fixtureRoot = mkdtempSync(join(tmpdir(), "pi-generate-models-"));
+	temporaryRoots.push(fixtureRoot);
+	const isolatedPackageRoot = join(fixtureRoot, "package");
+	mkdirSync(isolatedPackageRoot);
+	for (const entry of ["package.json", "scripts", "src"]) {
+		cpSync(join(packageRoot, entry), join(isolatedPackageRoot, entry), { recursive: true });
+	}
+	return { fixtureRoot, isolatedPackageRoot };
+}
 
 afterEach(() => {
 	for (const root of temporaryRoots.splice(0)) rmSync(root, { force: true, recursive: true });
@@ -14,27 +36,10 @@ afterEach(() => {
 
 describe("strict model generation", () => {
 	it("fails before mutating generated data when an Individual model loses tool support", () => {
-		const fixtureRoot = mkdtempSync(join(tmpdir(), "pi-generate-models-"));
-		temporaryRoots.push(fixtureRoot);
-		const isolatedPackageRoot = join(fixtureRoot, "package");
-		mkdirSync(isolatedPackageRoot);
-		for (const entry of ["package.json", "scripts", "src"]) {
-			cpSync(join(packageRoot, entry), join(isolatedPackageRoot, entry), { recursive: true });
-		}
+		const { fixtureRoot, isolatedPackageRoot } = createIsolatedPackage();
 		const preloadPath = join(fixtureRoot, "mock-models-dev.mjs");
-		const modelIds = [
-			"deepseek-v4-flash-0731",
-			"deepseek-v4-pro",
-			"deepseek-v4-pro-0813",
-			"glm-5.2",
-			"qwen3.6-flash",
-			"qwen3.7-max",
-			"qwen3.7-plus",
-			"qwen3.8-max",
-			"qwen3.8-max-preview",
-		];
 		const sourceModels = Object.fromEntries(
-			modelIds.map((id) => [
+			individualModelIds.map((id) => [
 				id,
 				{
 					id,
@@ -82,5 +87,60 @@ describe("strict model generation", () => {
 			isolatedBefore,
 		);
 		expect(generatedPaths.map((path) => readFileSync(join(packageRoot, path), "utf8"))).toEqual(sourceBefore);
+	});
+
+	it("registers a supplied Fire Pass turbo router through the Anthropic-compatible API", () => {
+		const { fixtureRoot, isolatedPackageRoot } = createIsolatedPackage();
+		const preloadPath = join(fixtureRoot, "mock-models-dev.mjs");
+		const outputRoot = join(fixtureRoot, "catalog");
+		// Provider inventories change independently of the router conversion contract.
+		const routerId = "accounts/fireworks/routers/fixture-turbo";
+		const catalog = {
+			"alibaba-token-plan": {
+				models: Object.fromEntries(individualModelIds.map((id) => [id, { id, name: id, tool_call: true }])),
+			},
+			"fireworks-ai": {
+				models: {
+					[routerId]: {
+						name: "Fixture Fire Pass Turbo",
+						tool_call: true,
+						modalities: { input: ["text", "image"] },
+					},
+				},
+			},
+		};
+		writeFileSync(
+			preloadPath,
+			`const catalog = ${JSON.stringify(catalog)};\n` +
+				`globalThis.fetch = async (input) => {\n` +
+				`  const url = String(input);\n` +
+				`  if (url === "https://models.dev/api.json") return Response.json(catalog);\n` +
+				`  if (["https://openrouter.ai/api/v1/models", "https://ai-gateway.vercel.sh/v1/models"].includes(url)) {\n` +
+				`    return Response.json({ data: [] });\n` +
+				`  }\n` +
+				`  throw new Error(\`Unexpected fetch: \${url}\`);\n` +
+				`};\n`,
+		);
+		const result = spawnSync(
+			process.execPath,
+			[
+				"--import",
+				pathToFileURL(preloadPath).href,
+				"scripts/generate-models.ts",
+				"--strict",
+				"--json-only",
+				"--json-output",
+				outputRoot,
+			],
+			{ cwd: isolatedPackageRoot, encoding: "utf8", timeout: 10_000 },
+		);
+		expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+		const models = JSON.parse(readFileSync(join(outputRoot, "providers/fireworks.json"), "utf8"));
+		expect(models[routerId]).toMatchObject({
+			id: routerId,
+			api: "anthropic-messages",
+			baseUrl: "https://api.fireworks.ai/inference",
+			input: ["text", "image"],
+		});
 	});
 });
